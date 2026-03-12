@@ -228,12 +228,15 @@ function renderClues() {
     return;
   }
 
+  const stripTrailingEnumeration = (text) => text.replace(/\s*\(([0-9,\-]+)\)\s*$/, "").trim();
+
   const appendClue = (targetEl, clue, direction) => {
     const item = document.createElement("li");
     item.id = `clue-${direction}-${clue.number}`;
 
     const clueText = state.clues[direction][String(clue.number)] || "";
-    item.textContent = `${clue.number}. ${clueText || "(no clue yet)"} (${clue.length})`;
+    const displayText = clueText ? stripTrailingEnumeration(clueText) : "(no clue yet)";
+    item.textContent = `${clue.number}. ${displayText} (${clue.length})`;
     targetEl.append(item);
   };
 

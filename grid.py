@@ -1,5 +1,6 @@
 import argparse
 import json
+import re
 
 import pdfplumber
 
@@ -105,7 +106,97 @@ def enumerate_slots(grid, black_char="#"):
     return numbering, across, down
 
 
-def grid_to_payload(grid, black_char="#", empty_char="_"):
+def _words_to_lines(words, top_tolerance=3):
+    if not words:
+        return []
+
+    ordered = sorted(words, key=lambda word: (word["top"], word["x0"]))
+    lines = []
+    current_line = [ordered[0]]
+    current_top = ordered[0]["top"]
+
+    for word in ordered[1:]:
+        if abs(word["top"] - current_top) <= top_tolerance:
+            current_line.append(word)
+            continue
+
+        lines.append(sorted(current_line, key=lambda item: item["x0"]))
+        current_line = [word]
+        current_top = word["top"]
+
+    lines.append(sorted(current_line, key=lambda item: item["x0"]))
+    return lines
+
+
+def _parse_clue_lines(lines):
+    clues = {}
+    current_number = None
+    current_text_parts = []
+    clue_pattern = re.compile(r"^(\d+)\s+(.*)$")
+
+    for line_words in lines:
+        line_text = " ".join(word["text"] for word in line_words).strip()
+        if not line_text:
+            continue
+
+        match = clue_pattern.match(line_text)
+        if match:
+            if current_number is not None:
+                clues[str(current_number)] = " ".join(current_text_parts).strip()
+
+            current_number = int(match.group(1))
+            current_text_parts = [match.group(2).strip()]
+        elif current_number is not None:
+            current_text_parts.append(line_text)
+
+    if current_number is not None:
+        clues[str(current_number)] = " ".join(current_text_parts).strip()
+
+    return clues
+
+
+def extract_clues(pdf_path, page_number=0):
+    with pdfplumber.open(pdf_path) as pdf:
+        page = pdf.pages[page_number]
+        words = page.extract_words(use_text_flow=True, keep_blank_chars=False)
+
+    across_heading = next((word for word in words if word["text"].strip().lower() == "across"), None)
+    down_heading = next((word for word in words if word["text"].strip().lower() == "down"), None)
+
+    if across_heading is None:
+        return {"across": {}, "down": {}}
+
+    across_words = [
+        word
+        for word in words
+        if word["top"] >= across_heading["top"] and word["x0"] < 170 and word["text"].strip().lower() != "across"
+    ]
+    across_clues = _parse_clue_lines(_words_to_lines(across_words))
+
+    if down_heading is None:
+        return {"across": across_clues, "down": {}}
+
+    down_words = [
+        word
+        for word in words
+        if word["top"] >= down_heading["top"] and word["x0"] >= 170 and word["text"].strip().lower() != "down"
+    ]
+    down_left_words = [word for word in down_words if word["x0"] < 300]
+    down_middle_words = [word for word in down_words if 300 <= word["x0"] < 430]
+    down_right_words = [word for word in down_words if word["x0"] >= 430]
+
+    down_clues = {}
+    down_clues.update(_parse_clue_lines(_words_to_lines(down_left_words)))
+    down_clues.update(_parse_clue_lines(_words_to_lines(down_middle_words)))
+    down_clues.update(_parse_clue_lines(_words_to_lines(down_right_words)))
+
+    return {
+        "across": across_clues,
+        "down": down_clues,
+    }
+
+
+def grid_to_payload(grid, black_char="#", empty_char="_", extracted_clues=None):
     rows = len(grid)
     cols = len(grid[0]) if rows else 0
     blocked = []
@@ -115,6 +206,40 @@ def grid_to_payload(grid, black_char="#", empty_char="_"):
         for col_index, value in enumerate(row):
             if value == black_char:
                 blocked.append([row_index, col_index])
+
+    across_clues = {str(slot["number"]): "" for slot in across_slots}
+    down_clues = {str(slot["number"]): "" for slot in down_slots}
+
+    if extracted_clues:
+        for number in across_clues:
+            if number in extracted_clues.get("across", {}):
+                across_clues[number] = extracted_clues["across"][number]
+        for number in down_clues:
+            if number in extracted_clues.get("down", {}):
+                down_clues[number] = extracted_clues["down"][number]
+
+        unmatched_across_numbers = [number for number, text in across_clues.items() if not text]
+        unmatched_down_numbers = [number for number, text in down_clues.items() if not text]
+
+        if unmatched_across_numbers:
+            extracted_across_ordered = [
+                extracted_clues["across"][number]
+                for number in sorted(extracted_clues.get("across", {}), key=int)
+                if extracted_clues["across"][number].strip()
+            ]
+            available = [text for text in extracted_across_ordered if text not in across_clues.values()]
+            for number, text in zip(unmatched_across_numbers, available):
+                across_clues[number] = text
+
+        if unmatched_down_numbers:
+            extracted_down_ordered = [
+                extracted_clues["down"][number]
+                for number in sorted(extracted_clues.get("down", {}), key=int)
+                if extracted_clues["down"][number].strip()
+            ]
+            available = [text for text in extracted_down_ordered if text not in down_clues.values()]
+            for number, text in zip(unmatched_down_numbers, available):
+                down_clues[number] = text
 
     return {
         "rows": rows,
@@ -132,8 +257,8 @@ def grid_to_payload(grid, black_char="#", empty_char="_"):
             "down": down_slots,
         },
         "clues": {
-            "across": {str(slot["number"]): "" for slot in across_slots},
-            "down": {str(slot["number"]): "" for slot in down_slots},
+            "across": across_clues,
+            "down": down_clues,
         },
     }
 
@@ -213,7 +338,13 @@ def main():
             output_file.write(text_grid + "\n")
 
     if args.json_out:
-        payload = grid_to_payload(grid, black_char=args.black, empty_char=args.empty)
+        extracted_clues = extract_clues(args.pdf, page_number=args.page)
+        payload = grid_to_payload(
+            grid,
+            black_char=args.black,
+            empty_char=args.empty,
+            extracted_clues=extracted_clues,
+        )
         with open(args.json_out, "w", encoding="utf-8") as output_file:
             json.dump(payload, output_file, indent=2)
             output_file.write("\n")
